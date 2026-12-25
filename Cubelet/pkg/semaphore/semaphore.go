@@ -19,6 +19,8 @@ import (
 type waiter struct {
 	n     int64
 	ready chan<- struct{}
+	list  *list.List
+	elem  *list.Element
 }
 
 func NewWeighted(n int64) *Weighted {
@@ -56,8 +58,8 @@ func (s *Weighted) Acquire(ctx context.Context, n int64) error {
 	}
 
 	ready := make(chan struct{})
-	w := waiter{n: n, ready: ready}
-	elem := waiterList.PushBack(w)
+	w := &waiter{n: n, ready: ready, list: waiterList}
+	w.elem = waiterList.PushBack(w)
 	s.mu.Unlock()
 
 	select {
@@ -66,10 +68,19 @@ func (s *Weighted) Acquire(ctx context.Context, n int64) error {
 		s.mu.Lock()
 		select {
 		case <-ready:
-
+			// The grant won the race with cancellation. The caller must release it.
 			err = nil
 		default:
-			waiterList.Remove(elem)
+			isFront := w.list == &s.waiters && w.elem == s.waiters.Front()
+			if w.list != nil && w.elem != nil {
+				w.list.Remove(w.elem)
+				w.list = nil
+				w.elem = nil
+			}
+			// If we were at the front, notify subsequent waiters that may now fit.
+			if isFront {
+				s.notifyWaiters()
+			}
 		}
 		s.mu.Unlock()
 		return err
@@ -97,23 +108,32 @@ func (s *Weighted) Release(n int64) {
 		s.mu.Unlock()
 		panic("semaphore: bad release")
 	}
+	s.notifyWaiters()
+	s.mu.Unlock()
+}
+
+// notifyWaiters grants available capacity to waiters in FIFO order.
+// The caller must hold s.mu.
+func (s *Weighted) notifyWaiters() {
 	for {
 		next := s.waiters.Front()
 		if next == nil {
-			break
+			break // No more waiters blocked.
 		}
 
-		w := next.Value.(waiter)
+		w := next.Value.(*waiter)
 		if s.size-s.cur < w.n {
-
+			// Not enough tokens for the next waiter. Leave all remaining waiters
+			// blocked to avoid starving large requests.
 			break
 		}
 
 		s.cur += w.n
 		s.waiters.Remove(next)
+		w.list = nil
+		w.elem = nil
 		close(w.ready)
 	}
-	s.mu.Unlock()
 }
 
 func (s *Weighted) Size() int64 {
@@ -130,60 +150,28 @@ func (s *Weighted) Resize(n int64) {
 		panic("semaphore: bad resize")
 	}
 
-	element := s.impossibleWaiters.Front()
-	for {
-		if element == nil {
-			break
-		}
-
-		w := element.Value.(waiter)
-		if s.size < w.n {
-
-			element = element.Next()
-			continue
-		}
-
-		s.waiters.PushBack(w)
-		toRemove := element
-		element = element.Next()
-		s.impossibleWaiters.Remove(toRemove)
-
-	}
-
-	element = s.waiters.Front()
-	for {
-		if element == nil {
-			break
-		}
-
-		w := element.Value.(waiter)
+	for element := s.impossibleWaiters.Front(); element != nil; {
+		next := element.Next()
+		w := element.Value.(*waiter)
 		if s.size >= w.n {
-
-			element = element.Next()
-			continue
+			s.impossibleWaiters.Remove(element)
+			w.list = &s.waiters
+			w.elem = s.waiters.PushBack(w)
 		}
-
-		s.impossibleWaiters.PushBack(w)
-		toRemove := element
-		element = element.Next()
-		s.waiters.Remove(toRemove)
+		element = next
 	}
 
-	for {
-		next := s.waiters.Front()
-		if next == nil {
-			break
+	for element := s.waiters.Front(); element != nil; {
+		next := element.Next()
+		w := element.Value.(*waiter)
+		if s.size < w.n {
+			s.waiters.Remove(element)
+			w.list = &s.impossibleWaiters
+			w.elem = s.impossibleWaiters.PushBack(w)
 		}
-
-		w := next.Value.(waiter)
-		if s.size-s.cur < w.n {
-
-			break
-		}
-
-		s.cur += w.n
-		s.waiters.Remove(next)
-		close(w.ready)
+		element = next
 	}
+
+	s.notifyWaiters()
 	s.mu.Unlock()
 }

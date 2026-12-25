@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -299,4 +300,96 @@ func TestWeightedResizeUnblockImpossible(t *testing.T) {
 
 	}
 
+}
+
+// startBlockedAcquire waits for Acquire to block inside a synctest bubble.
+func startBlockedAcquire(t *testing.T, sem *Weighted, n int64) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- sem.Acquire(ctx, n) }()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		t.Fatalf("Acquire(%d) returned %v, want it to block", n, err)
+	default:
+	}
+	return cancel, done
+}
+
+func TestWeightedAcquireCancelNotifiesNext(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sem := NewWeighted(4)
+		if err := sem.Acquire(t.Context(), 2); err != nil {
+			t.Fatalf("initial Acquire: %v", err)
+		}
+
+		// B fits in the two free tokens but must queue behind A.
+		cancelA, doneA := startBlockedAcquire(t, sem, 3)
+		_, doneB := startBlockedAcquire(t, sem, 1)
+
+		cancelA()
+		if err := <-doneA; err != context.Canceled {
+			t.Fatalf("Acquire A err = %v, want context.Canceled", err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-doneB:
+			if err != nil {
+				t.Fatalf("Acquire B failed after A canceled: %v", err)
+			}
+		default:
+			t.Fatal("B remained blocked after the front waiter was canceled")
+		}
+		sem.Release(1)
+		sem.Release(2)
+		if cur := sem.GetCurrent(); cur != 0 {
+			t.Fatalf("current = %d, want 0", cur)
+		}
+	})
+}
+
+func TestWeightedAcquireCancelAfterResizeNoLeak(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name             string
+		initial, resized int64
+	}{
+		{"impossible_to_waiters", 2, 4},
+		{"waiters_to_impossible", 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sem := NewWeighted(tc.initial)
+				if err := sem.Acquire(t.Context(), 2); err != nil {
+					t.Fatalf("initial Acquire: %v", err)
+				}
+
+				// Holding two tokens keeps the request blocked across the queue move.
+				cancel, done := startBlockedAcquire(t, sem, 3)
+				sem.Resize(tc.resized)
+				cancel()
+				if err := <-done; err != context.Canceled {
+					t.Fatalf("Acquire err = %v, want context.Canceled", err)
+				}
+
+				// Make the request satisfiable to expose any orphaned waiter.
+				sem.Release(2)
+				if tc.resized < 4 {
+					sem.Resize(4)
+				}
+				if cur := sem.GetCurrent(); cur != 0 {
+					t.Fatalf("capacity leaked after cancellation: current = %d, want 0", cur)
+				}
+				if _, ok := sem.TryAcquire(4); !ok {
+					t.Fatal("expected all four tokens to be available")
+				}
+				sem.Release(4)
+			})
+		})
+	}
 }
